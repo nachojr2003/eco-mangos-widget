@@ -35,6 +35,44 @@
   var PRIMARY      = CFG.primaryColor;
   var SECONDARY    = CFG.secondaryColor;
 
+  // ── TURNSTILE (22-dic-2026) ─────────────────────────────────────────────────
+  // Desde el 12-dic un atacante creaba reservas falsas llamando directo a registrar-reserva y hacía salir correos a
+  // cualquier dirección. Cloudflare Turnstile verifica que quien envía el formulario es una persona (casi siempre sin
+  // que lo note) y n8n valida el token en el servidor antes de registrar nada.
+  var ECO_TS_SITEKEY = CFG.turnstileSiteKey || '0x4AAAAAAG9VzzGdErq6n-rn';
+  var ecoTsToken = '', ecoTsId = null, ecoTsEl = null, ecoTsCargando = false, ecoTsCola = [];
+  function ecoTsCargar(cb) {
+    if (window.turnstile) return cb();
+    ecoTsCola.push(cb);
+    if (ecoTsCargando) return;
+    ecoTsCargando = true;
+    var s = document.createElement('script');
+    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    s.async = true; s.defer = true;
+    s.onload = function () { var c = ecoTsCola; ecoTsCola = []; c.forEach(function (f) { try { f(); } catch (e) {} }); };
+    document.head.appendChild(s);
+  }
+  function ecoTsMontar(el) {
+    if (el) ecoTsEl = el;
+    if (!ecoTsEl) return;
+    ecoTsToken = '';
+    ecoTsCargar(function () {
+      if (!window.turnstile) return;
+      if (ecoTsId !== null) { try { window.turnstile.remove(ecoTsId); } catch (e) {} ecoTsId = null; }
+      ecoTsId = window.turnstile.render(ecoTsEl, {
+        sitekey: ECO_TS_SITEKEY, size: 'flexible', language: 'es',
+        callback: function (t) { ecoTsToken = t; },
+        'expired-callback': function () { ecoTsToken = ''; },
+        'error-callback': function () { ecoTsToken = ''; }
+      });
+    });
+  }
+  function ecoTsUsar() {
+    var t = ecoTsToken; ecoTsToken = '';
+    if (ecoTsId !== null && window.turnstile) { try { window.turnstile.reset(ecoTsId); } catch (e) {} }
+    return t;
+  }
+
   // Modo staff: se activa escribiendo la contraseña en el chat (Obs 4)
   var staffModeActive = false;
   var staffKeyValue = '';   // la clave que escribió el staff, solo en memoria de esta pestaña; va a n8n para validarla
@@ -416,6 +454,7 @@
           '<label class="eco-extra-row"><input type="checkbox" id="eco-b-mariachis"><span>&#127930; Mariachis <em>(costo a coordinar)</em></span><button type="button" class="eco-extra-info" data-tip="mariachis" aria-label="Ver detalle">&#9432;</button></label>',
           '<div class="eco-extra-tip" id="eco-tip-mariachis">Show de mariachis para sorpresas (aniversarios, cumplea&ntilde;os, pedidas de mano). <strong>El costo lo confirma internamente el equipo de Eco Mangos</strong> al coordinar tu reserva o al WhatsApp 982 476 821.</div>',
         '</div>',
+        '<div id="eco-booking-ts" style="margin:8px 0;min-height:65px"></div>',
         '<div id="eco-booking-err" style="display:none"></div>',
         '<button id="eco-booking-submit">Enviar solicitud de reserva</button>',
         '<button id="eco-booking-to-lead">&#8592; Prefiero dejar mis datos de contacto</button>',
@@ -953,6 +992,7 @@
     // Obs 6: ocultar "Prefiero dejar mis datos de contacto" en booking de staff
     $bookToLead.style.display = staffBooking ? 'none' : '';
     $bookForm.style.display = 'flex';
+    ecoTsMontar(document.getElementById('eco-booking-ts'));
   }
 
   function exitBookingMode() {
@@ -1406,6 +1446,13 @@
 
     if (!valid) return;
 
+    if (!ecoTsToken) {
+      $bookErr.textContent = 'Estamos verificando que no eres un robot. Espera un segundo y vuelve a tocar el botón.';
+      $bookErr.style.display = 'block';
+      return;
+    }
+    var tsTokenUsado = ecoTsUsar();
+
     $bookSubmit.disabled = true; $bookSubmit.textContent = 'Enviando...';
 
     var payload = {
@@ -1426,11 +1473,23 @@
       fuente:          staffBooking ? 'Staff' : undefined,
       registrado_por:  staffBooking ? $bRegistrado.value : undefined,
       staff_key:       staffBooking ? staffKeyValue : undefined,
+      cf_turnstile:    tsTokenUsado,
     };
 
     (window.fetch ? window.fetch(N8N_RESERVA, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }) : xhrFetch(N8N_RESERVA, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }))
       .then(function (r) { return r.json(); })
       .then(function (data) {
+        data = Array.isArray(data) ? data[0] : data;
+        // 22-dic-2026: si el sistema rechaza la reserva (datos, disponibilidad o verificación), el huésped lo ve y puede
+        // corregir; antes el widget decía «¡Reserva registrada!» igual.
+        if (!data || data.exito === false) {
+          $bookSubmit.disabled = false; $bookSubmit.textContent = 'Enviar solicitud de reserva';
+          $bookErr.textContent = (data && data.mensaje) ? String(data.mensaje).replace(/\s*Pídeselos al huésped\.?\s*$/, '') : 'No pudimos registrar la reserva. Escríbenos al WhatsApp 982 476 821.';
+          $bookErr.style.display = 'block';
+          ecoTsMontar();
+          scrollToBottom();
+          return;
+        }
         var wasStaff = staffBooking;
         bookingDone = !wasStaff;
         var actionBtn = $msgs.querySelector('.eco-action-btn');
